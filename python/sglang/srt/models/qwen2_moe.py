@@ -407,6 +407,7 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
                         or get_moe_a2a_backend().is_flashinfer_megamoe()
                         or get_moe_a2a_backend().is_megamoe()
                         or get_moe_a2a_backend().is_ascend_fuseep()
+                        or get_moe_a2a_backend().is_zbal_fuseep()
                     )
                     else {}
                 ),
@@ -429,6 +430,7 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             or get_moe_a2a_backend().is_deepep_v2()
             or get_moe_a2a_backend().is_mori()
             or get_moe_a2a_backend().is_ascend_fuseep()
+            or get_moe_a2a_backend().is_zbal_fuseep()
         ):
             self.num_experts = (
                 config.num_experts + get_exec().moe.ep_num_redundant_experts
@@ -846,6 +848,7 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             or get_moe_a2a_backend().is_deepep_v2()
             or get_moe_a2a_backend().is_mori()
             or get_moe_a2a_backend().is_ascend_fuseep()
+            or get_moe_a2a_backend().is_zbal_fuseep()
         ):
             return self._forward_deepep(hidden_states, forward_batch)
 
