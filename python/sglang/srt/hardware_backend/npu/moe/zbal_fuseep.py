@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import atexit
 import functools
+import ipaddress
 import logging
 import os
 from typing import TYPE_CHECKING
@@ -273,16 +274,31 @@ def _pool_bytes(layer: FusedMoE, layouts: tuple) -> int:
     return pool
 
 
+def _is_local_only_host(host: str) -> bool:
+    """Loopback / wildcard hosts cannot be dialed from another node."""
+    if host == "localhost":
+        return True
+    try:
+        addr = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return addr.is_loopback or addr.is_unspecified
+
+
 def _pool_bootstrap_url() -> str:
     parallel = get_parallel()
     url = envs.SGLANG_ZBAL_BOOTSTRAP_URL.get()
-    if parallel.pp_size == 1:
-        return url
 
     if url.startswith(("etcd://", "reg://")):
+        if parallel.pp_size == 1:
+            return url
         endpoint, _, instance = url.partition("#")
         prefix = f"{instance}-" if instance else ""
         return f"{endpoint}#{prefix}pp{parallel.pp_rank}"
+
+    if parallel.pp_size == 1 and parallel.nnodes == 1:
+        # Single node: pass through; empty keeps zbal's own loopback default.
+        return url
 
     master_host = os.getenv("MASTER_ADDR")
     master_port = os.getenv("MASTER_PORT", "")
@@ -306,9 +322,11 @@ def _pool_bootstrap_url() -> str:
         )
         raise ValueError("ZBAL FuseEP bootstrap TCP port is out of range")
 
-    # The TCP store listens on the host of the stage's first rank.
+    # The TCP store listens on the host of the stage's first rank. Across nodes a
+    # loopback endpoint (the single-node default / recipe) is unreachable, so take
+    # the first rank's routable IP; pp_rank > 0 always needs its own stage host.
     host = endpoint.host
-    if parallel.nnodes > 1 and (parallel.pp_rank > 0 or not (url or master_host)):
+    if parallel.nnodes > 1 and (parallel.pp_rank > 0 or _is_local_only_host(host)):
         stage = parallel.tp_group
         address = [get_local_ip_auto() if stage.rank_in_group == 0 else None]
         dist.broadcast_object_list(address, src=stage.ranks[0], group=stage.cpu_group)
