@@ -17,6 +17,7 @@ import torch.distributed as dist
 from sglang.srt.environ import envs
 from sglang.srt.layers.dp_attention import get_is_extend_in_batch
 from sglang.srt.runtime_context import get_parallel, get_server_args
+from sglang.srt.utils.network import NetworkAddress, get_local_ip_auto
 
 if TYPE_CHECKING:
     from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
@@ -272,30 +273,62 @@ def _pool_bytes(layer: FusedMoE, layouts: tuple) -> int:
     return pool
 
 
+def _pool_bootstrap_url() -> str:
+    parallel = get_parallel()
+    url = envs.SGLANG_ZBAL_BOOTSTRAP_URL.get()
+    if parallel.pp_size == 1:
+        return url
+
+    if url.startswith(("etcd://", "reg://")):
+        endpoint, _, instance = url.partition("#")
+        prefix = f"{instance}-" if instance else ""
+        return f"{endpoint}#{prefix}pp{parallel.pp_rank}"
+
+    master_host = os.getenv("MASTER_ADDR")
+    master_port = os.getenv("MASTER_PORT", "")
+    if url:
+        try:
+            endpoint = NetworkAddress.parse(url.removeprefix("tcp://"))
+        except ValueError:
+            logger.error("ZBAL FuseEP: invalid TCP bootstrap URL for PP stage %s", parallel.pp_rank)
+            raise
+    else:
+        base_port = int(master_port) - 20 if master_port.isdecimal() else 6789
+        endpoint = NetworkAddress(master_host or "127.0.0.1", base_port)
+
+    port = endpoint.port + parallel.pp_rank
+    if not (0 < endpoint.port <= port <= 65535):
+        logger.error(
+            "ZBAL FuseEP: invalid bootstrap TCP port %s for PP stage %s (base port %s)",
+            port,
+            parallel.pp_rank,
+            endpoint.port,
+        )
+        raise ValueError("ZBAL FuseEP bootstrap TCP port is out of range")
+
+    # The TCP store listens on the host of the stage's first rank.
+    host = endpoint.host
+    if parallel.nnodes > 1 and (parallel.pp_rank > 0 or not (url or master_host)):
+        stage = parallel.tp_group
+        address = [get_local_ip_auto() if stage.rank_in_group == 0 else None]
+        dist.broadcast_object_list(address, src=stage.ranks[0], group=stage.cpu_group)
+        host = address[0]
+    return NetworkAddress(host, port).to_tcp()
+
+
 def init_pool(layer: FusedMoE, layouts: tuple) -> None:
-    """Initialize the pool-only symmetric pool before weights exist; the world group must already
-    be published because the pool is sized per world rank."""
+    """Initialize the pool and world communicator for the current PP stage."""
     import zbal
 
-    if dist.is_available() and dist.is_initialized():
-        world_size, rank_id = dist.get_world_size(), dist.get_rank()
-    else:
-        parallel = get_parallel()
-        try:
-            world_size = parallel.world_group.world_size
-            rank_id = parallel.world_group.rank_in_group
-        except (RuntimeError, ValueError):
-            logger.error(
-                "ZBAL FuseEP: world group is not published while the pool is being created, so "
-                "world_size/rank_id are unavailable; pool init cannot guess them from tp"
-            )
-            raise
-
+    parallel = get_parallel()
+    stage = parallel.tp_group
+    world_size, rank_id = stage.world_size, stage.rank_in_group
     device_id = torch.npu.current_device()
     pool_bytes = _pool_bytes(layer, layouts)
-    ip_port = envs.SGLANG_ZBAL_BOOTSTRAP_URL.get() or ""
+    ip_port = _pool_bootstrap_url()
     logger.info(
-        "ZBAL FuseEP pool-only init: world=%s device=%s rank=%s pool=%.3f GiB bootstrap=%s",
+        "ZBAL FuseEP pool-only init: pp_rank=%s world=%s device=%s rank=%s pool=%.3f GiB bootstrap=%s",
+        parallel.pp_rank,
         world_size,
         device_id,
         rank_id,
@@ -303,16 +336,23 @@ def init_pool(layer: FusedMoE, layouts: tuple) -> None:
         ip_port or "<default>",
     )
     ok = zbal.zbal_init_static_pool(
-        int(world_size), int(device_id), int(rank_id), pool_bytes, ip_port=ip_port
+        world_size,
+        device_id,
+        rank_id,
+        pool_bytes,
+        ip_port=ip_port,
+        sync_group=stage.cpu_group if parallel.pp_size > 1 else None,
     )
     if not ok:
         logger.error(
-            "ZBAL FuseEP pool-only init failed: world=%s rank=%s pool_bytes=%s",
+            "ZBAL FuseEP pool-only init failed: pp_rank=%s world=%s rank=%s pool_bytes=%s",
+            parallel.pp_rank,
             world_size,
             rank_id,
             pool_bytes,
         )
         raise RuntimeError("zbal_init_static_pool failed; check pool size / bootstrap url")
+    zbal.create_world_comm(world_size, rank_id)
 
 
 # Smallest expert-weight set a real MoE layer allocates; the check only has to separate "went to
@@ -678,15 +718,18 @@ def prepare_weights(
         raise ValueError("ZBAL FuseEP requires contiguous experts without redundancy")
 
     if dist.is_available() and dist.is_initialized():
-        world = dist.get_world_size()
+        # The pool and its world comm span one PP stage (init_pool uses tp_group), not the global
+        # world; EP must cover that stage.
+        world = get_parallel().tp_group.world_size
         if layer.moe_ep_size != world:
             logger.error(
-                "ZBAL FuseEP: layer_id=%s ep_size=%s must span world=%s (FuseEP exchange is WORLD-wide)",
+                "ZBAL FuseEP: layer_id=%s ep_size=%s must span the PP-stage world=%s "
+                "(FuseEP exchange spans the stage's tp group)",
                 getattr(layer, "layer_id", "?"),
                 layer.moe_ep_size,
                 world,
             )
-            raise ValueError("ZBAL FuseEP requires moe_ep_size == world_size")
+            raise ValueError("ZBAL FuseEP requires moe_ep_size == PP-stage world_size")
 
     scale_attr = _resolve_scale_attr(layer, prefix, scale_attr)
     weight = getattr(layer, f"{prefix}_weight", None)
@@ -851,8 +894,14 @@ def _create_buffer(layer: FusedMoE, layouts: tuple):
     """Create the FuseEP Buffer and allocate the resident workspace (called once by ``ensure_pool``)."""
     from zbal import Buffer
 
-    group = get_parallel().moe_ep_group.device_group
-    buf = Buffer(group, num_nvl_bytes=0, num_rdma_bytes=0, low_latency_mode=False)
+    parallel = get_parallel()
+    buf = Buffer(
+        parallel.moe_ep_group.device_group,
+        num_nvl_bytes=0,
+        num_rdma_bytes=0,
+        low_latency_mode=False,
+        world_group=parallel.tp_group.device_group,
+    )
     ws_bytes = _workspace_bytes(layer, layouts)
     buf.malloc_dfc_workspace(ws_bytes)
     return buf
@@ -863,8 +912,8 @@ def _check_startup_ledger() -> None:
 
     The pool is sized before the model is built (from ``SGLANG_ZBAL_DFC_MOE_LAYERS`` and the first
     layer's flavor), so the only place the reservation can be checked is after every MoE layer has
-    gone through the ABI. A mismatch means the pool is either short (would have OOM'd) or
-    over-reserved (wasted HBM), hence the hard error.
+    gone through the ABI. An undersized reservation is a hard error; over-reservation only wastes
+    HBM and is tolerated with a warning.
     """
     state = ZbalFuseEpState.instance()
     if state.startup_checked:
@@ -892,21 +941,31 @@ def _check_startup_ledger() -> None:
         ledger.get("weights", 0) / 2**30,
         ledger.get("workspace", 0) / 2**30,
     )
-    if moe_layers is not None and built != moe_layers:
+    if moe_layers is not None and built > moe_layers:
         logger.error(
             "ZBAL FuseEP: %s MoE layers went through the FuseEP ABI but "
-            "SGLANG_ZBAL_DFC_MOE_LAYERS=%s; the pool reservation does not match the model",
+            "SGLANG_ZBAL_DFC_MOE_LAYERS=%s; the pool reservation is too small",
             built,
             moe_layers,
         )
-        raise ValueError("ZBAL FuseEP: built MoE layer count differs from SGLANG_ZBAL_DFC_MOE_LAYERS")
-    # The ledger's weight share is the only proof that the expert weights really sit in the pool:
+        raise ValueError("ZBAL FuseEP: built MoE layer count exceeds SGLANG_ZBAL_DFC_MOE_LAYERS")
+    if moe_layers is not None and built < moe_layers:
+        logger.warning(
+            "ZBAL FuseEP: only %s MoE layers went through the FuseEP ABI but "
+            "SGLANG_ZBAL_DFC_MOE_LAYERS=%s; the pool over-reserves %s layers (%.3f GiB) of HBM",
+            built,
+            moe_layers,
+            moe_layers - built,
+            (moe_layers - built) * (ledger.get("per_layer") or 0) / 2**30,
+        )
+    # The weight share is the only proof that the expert weights really sit in the pool:
     # everything else (pool created, layers built, ABI tensors repacked) also holds when the
-    # allocations silently took the native allocator instead.
-    weights = ledger.get("weights") or 0
+    # allocations silently took the native allocator instead. Price the built layers, not the
+    # reservation: over-reservation is allowed, so the env-based budget may exceed occupancy.
+    weights = (ledger.get("per_layer") or 0) * built
     if weights and used < weights:
         logger.error(
-            "ZBAL FuseEP: pool holds %.3f GiB but the weights alone were budgeted at %.3f GiB; the "
+            "ZBAL FuseEP: pool holds %.3f GiB but the built layers' weights need %.3f GiB; the "
             "expert weights were not allocated from the pool (check that the quant method uses "
             "zbal_fuseep.pooled_tensor and that PYTORCH_NPU_ALLOC_CONF does not divert allocations)",
             used / 2**30,
