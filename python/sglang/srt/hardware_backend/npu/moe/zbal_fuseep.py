@@ -17,7 +17,8 @@ import torch.distributed as dist
 
 from sglang.srt.environ import envs
 from sglang.srt.layers.dp_attention import get_is_extend_in_batch
-from sglang.srt.runtime_context import get_parallel, get_server_args
+from sglang.srt.runtime_context import get_parallel, get_schedule, get_server_args
+from sglang.srt.utils.common import cdiv
 from sglang.srt.utils.network import NetworkAddress, get_local_ip_auto
 
 if TYPE_CHECKING:
@@ -108,8 +109,7 @@ class ZbalFuseEpState:
         self.pool_layouts: tuple | None = None
         # Expert shape the pool was sized from; every MoE layer must match it.
         self.pool_shape_key: tuple | None = None
-        # Per-forward prefill token bound frozen with the pool sizing: the pool, the workspace and
-        # the runtime guard all read this snapshot.
+        # Per-rank prefill token bound shared by pool sizing, workspace sizing and the runtime guard.
         self.max_prefill_tokens: int | None = None
         # Budget breakdown logged at init and re-read by the first-forward occupancy check.
         self.ledger: dict | None = None
@@ -171,8 +171,15 @@ def _prefill_ceiling() -> int:
 
 
 def _max_prefill_tokens() -> int:
-    """Per-forward prefill token bound: the chunk ceiling, or ``--max-prefill-tokens`` without it."""
-    return _prefill_ceiling() or int(get_server_args().max_prefill_tokens)
+    """Maximum prefill rows entering FuseEP on any EP rank."""
+    from sglang.srt.layers.layer_boundary.layout import batches_are_unpadded
+
+    tokens = _prefill_ceiling() or int(get_schedule().max_prefill_tokens)
+    attn_tp_size = get_parallel().attn_tp_size
+    if attn_tp_size > 1 and not batches_are_unpadded():
+        # MoE receives one attention-TP slice. Size for the largest slice after padding or split.
+        return cdiv(tokens, attn_tp_size)
+    return tokens
 
 
 def _bound_tokens() -> int:
@@ -256,7 +263,8 @@ def _pool_bytes(layer: FusedMoE, layouts: tuple) -> int:
         pool=pool,
     )
     logger.info(
-        "ZBAL FuseEP pool size: layouts=%s moe_layers=%s prefill_tokens=%s per_layer=%.3f GiB "
+        "ZBAL FuseEP pool size: layouts=%s moe_layers=%s prefill_tokens_per_rank=%s "
+        "per_layer=%.3f GiB "
         "(w13=%.3f w2=%.3f) weights=%.3f GiB transient=%.3f GiB workspace=%.3f GiB "
         "slack=%.3f GiB pool=%.3f GiB",
         layouts,
